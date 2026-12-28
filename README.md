@@ -1,12 +1,17 @@
-# Windows GitHub 上传脚本
+# GitHub 上传脚本
 
-在 Windows 上把本地文件夹或单个文件上传到 GitHub。将 [Upload-GitHub.cmd](Upload-GitHub.cmd) 和 [Upload-GitHub.ps1](Upload-GitHub.ps1) 放在同一目录。双击 `Upload-GitHub.cmd`，输入 `1` 新建仓库，或输入 `2` 更新已有仓库。
+把本地文件夹或单个文件上传到 GitHub。启动后输入 `1` 新建仓库，或输入 `2` 更新已有仓库。
+
+- **Windows**：将 [Upload-GitHub.cmd](Upload-GitHub.cmd) 和 [Upload-GitHub.ps1](Upload-GitHub.ps1) 放在同一目录，双击 `Upload-GitHub.cmd`。
+- **Linux**：先安装 Python 3.8 或更新版本、Git 及 GitHub CLI，再运行 `python3 upload-github.py`。Linux 入口见 [upload-github.py](upload-github.py)。
+
+在 Linux 或 WSL 中，相对路径以启动脚本的终端目录为准。WSL 下可用 `/mnt/d/项目目录` 访问 Windows D 盘。首次授权时按 GitHub CLI 提示操作，必要时在另一台设备的浏览器上输入终端显示的一次性设备码。
 
 ## 创建仓库
 
 在启动菜单输入 `1`。
 
-1. **检查工具。** 如果缺少 Git 或 GitHub CLI，输入 `y` 同意用 WinGet 安装。按提示查看并接受安装协议，Windows 弹出管理员授权时按需确认。
+1. **检查工具。** Windows 缺少 Git 或 GitHub CLI 时，输入 `y` 同意用 WinGet 安装。Linux 缺少工具时，先用系统包管理器安装，再重新运行脚本。
 2. **连接 GitHub。** 输入自己的 GitHub 用户名、个人主页地址，或准备创建的仓库地址。首次登录时输入 `y`，看到 `Press Enter` 就按回车打开浏览器。在 GitHub 网页上填入终端显示的一次性设备码，完成登录、双重验证（如启用）和授权。密码只在 GitHub 页面输入。脚本会核对授权账号，已经验证的登录可直接复用。
 3. **填写本地路径。** 支持文件夹和单文件，以及带中文、空格或多层子目录的长路径。可以输入绝对路径，也可以输入相对于启动时工作目录的路径。直接输入原路径即可。
 4. **填写仓库信息。** 按回车接受括号内的默认仓库名，或输入自定义名称。可见性回车为私有，输入 `public` 选择公开。提交信息必填，例如 `初始化 FileDDC 项目`。
