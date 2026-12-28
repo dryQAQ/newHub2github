@@ -1,4 +1,6 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param([switch]$UpdateExisting)
+
+$ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $originalConsoleEncoding = [Console]::OutputEncoding
 [Console]::OutputEncoding = $utf8
@@ -70,10 +72,14 @@ function Get-RequiredTool([string]$Name, [string]$PackageId, [string[]]$Location
     return $path
 }
 
-function Read-GitHubTarget {
+function Read-GitHubTarget([switch]$Existing) {
     $loginPattern = '[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*'
+    $prompt = if ($Existing) { '已有仓库网址或 所有者/仓库名' } else { 'GitHub 用户名、个人主页或新仓库网址' }
     while ($true) {
-        $value = (Read-Host 'GitHub 用户名、个人主页或新仓库网址').Trim()
+        $value = (Read-Host $prompt).Trim()
+        if ($Existing -and $value -match "^$loginPattern/[a-zA-Z0-9_.-]+/?$") {
+            $value = "github.com/$value"
+        }
         $login = $null
         $repo = $null
         if ($value -match "^$loginPattern$") {
@@ -82,8 +88,12 @@ function Read-GitHubTarget {
             $login = $Matches[1]
             if ($Matches[2]) { $repo = $Matches[2] -replace '\.git$', '' }
         }
-        if ($login -and $login.Length -le 39) {
+        if ($login -and $login.Length -le 39 -and (-not $Existing -or ($repo -and $repo -notin @('.', '..')))) {
             return [pscustomobject]@{ Login = $login; Repo = $repo }
+        }
+        if ($Existing) {
+            Write-Host '请输入 https://github.com/所有者/仓库名 或 所有者/仓库名。'
+            continue
         }
         Write-Host '请输入 GitHub 用户名、https://github.com/用户名 或 https://github.com/用户名/仓库名。'
     }
@@ -220,8 +230,9 @@ function Read-RepoVisibility {
     }
 }
 
-function Copy-Project($Source, [string]$Destination) {
+function Copy-Project($Source, [string]$Destination, [System.Collections.Generic.HashSet[string]]$GitLinks) {
     $sessionConfigPath = Get-ExtendedPath $script:sessionConfig
+    $updating = $null -ne $GitLinks
     $directories = New-Object 'System.Collections.Generic.Stack[object]'
     $directories.Push(@($Source.FullName, $Destination))
     while ($directories.Count) {
@@ -235,11 +246,16 @@ function Copy-Project($Source, [string]$Destination) {
                 continue
             }
             $copyPath = [IO.Path]::Combine($to, $entry.Name)
+            $relative = $copyPath.Substring($Destination.Length + 1).Replace('\', '/')
+            if ($updating -and $GitLinks.Contains($relative)) {
+                throw "本地文件或目录与远程符号链接或子模块同名。$relative"
+            }
             if ($entry -is [IO.DirectoryInfo]) {
                 [IO.Directory]::CreateDirectory($copyPath) | Out-Null
                 $directories.Push(@($entry.FullName, $copyPath))
             } else {
-                [IO.File]::Copy($entry.FullName, $copyPath)
+                [IO.File]::Copy($entry.FullName, $copyPath, $updating)
+                if ($updating) { $relative }
             }
         }
     }
@@ -256,19 +272,23 @@ function Invoke-SnapshotGit {
     return $result.Output
 }
 
-function New-Snapshot($Source, $Account, [string]$Message) {
+function Initialize-Snapshot {
     $script:snapshotPath = [IO.Path]::Combine($script:tempRoot, "github-upload-$([guid]::NewGuid().ToString('N'))")
     $destination = Get-ExtendedPath $script:snapshotPath
     [IO.Directory]::CreateDirectory($destination) | Out-Null
+    Invoke-SnapshotGit @('init', '--quiet', '--initial-branch=main', '--template=') | Out-Null
+    Invoke-SnapshotGit @('config', '--local', 'core.longpaths', 'true') | Out-Null
+}
 
+function New-Snapshot($Source, $Account, [string]$Message) {
+    Initialize-Snapshot
+    $destination = Get-ExtendedPath $script:snapshotPath
     if ($Source.IsDirectory) {
         Copy-Project $Source $destination
     } else {
         [IO.File]::Copy($Source.FullName, [IO.Path]::Combine($destination, $Source.Name))
     }
 
-    Invoke-SnapshotGit @('init', '--quiet', '--initial-branch=main', '--template=') | Out-Null
-    Invoke-SnapshotGit @('config', '--local', 'core.longpaths', 'true') | Out-Null
     if ($Source.IsDirectory) {
         Invoke-SnapshotGit @('add', '--all') | Out-Null
     } else {
@@ -277,22 +297,32 @@ function New-Snapshot($Source, $Account, [string]$Message) {
     if (-not (Invoke-SnapshotGit @('ls-files', '--cached'))) {
         throw '没有可提交的文件。请检查选择的路径和 .gitignore。'
     }
+    Save-SnapshotCommit $Account $Message
+    Get-SnapshotFiles
+}
+
+function Save-SnapshotCommit($Account, [string]$Message) {
     $email = "$($Account.Id)+$($Account.Login)@users.noreply.github.com"
-    $messagePath = [IO.Path]::Combine($destination, '.git\upload-message.txt')
+    $messagePath = Get-ExtendedPath ([IO.Path]::Combine($script:snapshotPath, '.git\upload-message.txt'))
     [IO.File]::WriteAllText($messagePath, $Message, $utf8)
     Invoke-SnapshotGit @('-c', "user.name=$($Account.Login)", '-c', "user.email=$email",
         'commit', '--quiet', '--no-gpg-sign', '--cleanup=verbatim', '--file=.git/upload-message.txt') | Out-Null
     [IO.File]::Delete($messagePath)
+}
 
+function Get-SnapshotFiles([System.Collections.Generic.Dictionary[string,string]]$Changes) {
     $tree = Invoke-SnapshotGit @('ls-tree', '-r', '-l', '-z', 'HEAD')
     foreach ($entry in $tree.Split([char[]]@([char]0), [System.StringSplitOptions]::RemoveEmptyEntries)) {
-        if ($entry -notmatch '(?s)^\d+ blob [0-9a-f]+ +([0-9]+)\t(.+)$') {
+        if ($entry -notmatch '(?s)^\d+ (blob|commit) [0-9a-f]+ +([0-9]+|-)\t(.+)$') {
             throw '无法读取待上传提交中的文件清单。'
         }
-        $bytes = [long]$Matches[1]
-        $file = $Matches[2]
+        $file = $Matches[3]
+        if ($null -ne $Changes -and -not $Changes.ContainsKey($file)) { continue }
+        if ($Matches[1] -ne 'blob') { throw "无法提交子模块变更。$file" }
+        $bytes = [long]$Matches[2]
         if ($bytes -gt 100MB) { throw "文件超过 GitHub 的 100 MiB 限制。$file" }
-        [pscustomobject]@{ Path = $file; Size = $bytes }
+        $status = if ($null -ne $Changes) { $Changes[$file] }
+        [pscustomobject]@{ Path = $file; Size = $bytes; Status = $status }
     }
 }
 
@@ -355,28 +385,204 @@ function New-GitHubRepository([string]$Login, [string]$Name, [bool]$Private) {
     }
 }
 
-function Send-Snapshot([string]$CommitId) {
+function Get-ExistingRepository($Target) {
+    $result = Invoke-Native $script:ghPath @('api', '--hostname', 'github.com',
+        "repos/$($Target.Login)/$($Target.Repo)")
+    if ($result.Code -ne 0) {
+        Show-NativeFailure $result
+        throw '无法读取仓库。请检查仓库地址、登录账号和访问权限。'
+    }
+    $repository = $result.Output | ConvertFrom-Json
+    if ($repository.archived -or $repository.disabled -or $repository.permissions.push -eq $false) {
+        throw '当前账号无法推送到该仓库。请检查仓库状态和写入权限。'
+    }
+    if ($repository.full_name -notmatch '^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$' -or -not $repository.default_branch) {
+        throw 'GitHub 返回的仓库信息不完整。'
+    }
+    return $repository
+}
+
+function Read-UpdateBranch([string]$DefaultBranch, [string[]]$Branches) {
+    if ($Branches.Count) {
+        Write-Host '远程仓库分支'
+        foreach ($name in $Branches) {
+            if ($name -ceq $DefaultBranch) {
+                Write-Host "  $name（默认）"
+            } else {
+                Write-Host "  $name"
+            }
+        }
+    } else {
+        Write-Host "仓库还没有分支，首次提交将使用 $DefaultBranch。"
+        $Branches = @($DefaultBranch)
+    }
+
+    $prompt = '要更新的分支'
+    if ($Branches -ccontains $DefaultBranch) { $prompt = "$prompt [$DefaultBranch]" }
+    while ($true) {
+        $branch = (Read-Host $prompt).Trim()
+        if (-not $branch -and $Branches -ccontains $DefaultBranch) { $branch = $DefaultBranch }
+        if ($branch.Contains('"') -or $branch.StartsWith('-')) {
+            Write-Host '请输入有效的 Git 分支名。'
+            continue
+        }
+        if ($Branches -ccontains $branch) { return $branch }
+        Write-Host '请输入上方列出的分支名，注意大小写。'
+    }
+}
+
+function Invoke-RemoteGit([string[]]$Arguments) {
     $credentialArgs = @('-C', $script:snapshotPath, '-c', 'credential.helper=',
         '-c', 'credential.helper=!gh auth git-credential', '-c', 'credential.interactive=false')
+    return Invoke-Native $script:gitPath ($credentialArgs + $Arguments)
+}
+
+function Get-RemoteBranches {
+    $heads = Invoke-RemoteGit @('ls-remote', '--heads', 'origin')
+    if ($heads.Code -ne 0) {
+        Show-NativeFailure $heads
+        throw '无法读取远程分支。'
+    }
+    foreach ($line in ($heads.Output -split '\r?\n')) {
+        if ($line -match '^[0-9a-f]+\trefs/heads/(.+)$') { $Matches[1] }
+    }
+}
+
+function Checkout-ExistingBranch([string]$Branch) {
+    $ref = "refs/heads/$Branch"
+    $fetch = Invoke-RemoteGit @('fetch', '--no-tags', '--depth=1', 'origin', $ref)
+    if ($fetch.Code -ne 0) {
+        Show-NativeFailure $fetch
+        throw "无法拉取分支 $Branch。"
+    }
+    Invoke-SnapshotGit @('config', '--local', 'core.symlinks', 'false') | Out-Null
+    Invoke-SnapshotGit @('checkout', '--quiet', '--detach', '--no-recurse-submodules', 'FETCH_HEAD') | Out-Null
+    $script:updateBase = (Invoke-SnapshotGit @('rev-parse', 'HEAD')).Trim()
+}
+
+function Stage-Update($Source) {
+    $destination = Get-ExtendedPath $script:snapshotPath
+    $gitLinks = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $indexEntries = Invoke-SnapshotGit @('ls-files', '--stage', '-z')
+    foreach ($entry in $indexEntries.Split([char]0)) {
+        if ($entry -match '^(?:120000|160000) [a-f0-9]+ 0\t(.+)$') {
+            [void]$gitLinks.Add($Matches[1])
+        }
+    }
+    if (-not $Source.IsDirectory) {
+        if ($gitLinks.Contains($Source.Name)) { throw "本地文件与远程符号链接或子模块同名。$($Source.Name)" }
+        [IO.File]::Copy($Source.FullName, [IO.Path]::Combine($destination, $Source.Name), $true)
+        Invoke-SnapshotGit @('--literal-pathspecs', 'add', '--force', '--', $Source.Name) | Out-Null
+        return
+    }
+
+    $copied = @(Copy-Project $Source $destination $gitLinks)
+    $eligible = Invoke-SnapshotGit @('ls-files', '--cached', '--others', '--exclude-standard', '-z')
+    $eligiblePaths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($path in $eligible.Split([char]0)) { [void]$eligiblePaths.Add($path) }
+    $paths = @($copied | Where-Object { $eligiblePaths.Contains($_) })
+    if (-not $paths.Count) { return }
+    $pathList = [IO.Path]::Combine($destination, '.git\upload-paths')
+    [IO.File]::WriteAllText($pathList, ($paths -join [char]0) + [char]0, $utf8)
+    Invoke-SnapshotGit @('--literal-pathspecs', 'add', '--pathspec-from-file=.git/upload-paths',
+        '--pathspec-file-nul') | Out-Null
+    [IO.File]::Delete($pathList)
+}
+
+function Get-StagedChanges {
+    $changes = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    $diff = Invoke-SnapshotGit @('diff', '--cached', '--name-status', '--no-renames', '-z')
+    $parts = $diff.Split([char[]]@([char]0), [System.StringSplitOptions]::RemoveEmptyEntries)
+    for ($index = 0; $index -lt $parts.Length; $index += 2) {
+        $changes.Add($parts[$index + 1], $parts[$index])
+    }
+    return ,$changes
+}
+
+function Update-GitHubRepository {
+    $target = Read-GitHubTarget -Existing
+    $active = Invoke-Native $script:ghPath @('api', '--hostname', 'github.com', 'user', '--jq', '.login')
+    $defaultLogin = if ($active.Code -eq 0 -and $active.Output.Trim()) { $active.Output.Trim() } else { $target.Login }
+    do {
+        $login = (Read-Host "用于推送的 GitHub 用户名 [$defaultLogin]").Trim()
+        if (-not $login) { $login = $defaultLogin }
+        if ($login -notmatch '^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*$' -or $login.Length -gt 39) {
+            Write-Host '请输入有效的 GitHub 用户名。'
+        } else { break }
+    } while ($true)
+    $script:account = Connect-GitHub $login
+    $repository = Get-ExistingRepository $target
+    $script:remoteUrl = "https://github.com/$($repository.full_name)"
+    Initialize-Snapshot
     Invoke-SnapshotGit @('remote', 'add', 'origin', "$script:remoteUrl.git") | Out-Null
+    $branches = @(Get-RemoteBranches)
+    $script:branch = Read-UpdateBranch $repository.default_branch $branches
+    if ($branches.Count) {
+        Write-Host "正在读取远程分支 $script:branch…"
+        Checkout-ExistingBranch $script:branch
+    }
+
+    Write-Host '文件夹内容按仓库根目录合入，单文件按原文件名放在仓库根目录。'
+    $source = Read-Source
+    Stage-Update $source
+    $changes = Get-StagedChanges
+    if ($changes.Count -eq 0) {
+        Write-Host '没有需要推送的改动。'
+        return
+    }
+    foreach ($change in $changes.GetEnumerator()) {
+        if ($change.Value -notin @('A', 'M')) { throw "检测到不支持的文件变更。$($change.Key)" }
+    }
+    do { $message = Read-Host '提交信息' } while (-not $message.Trim())
+    Save-SnapshotCommit $script:account $message
+    $files = @(Get-SnapshotFiles $changes)
+    if ($files.Count -ne $changes.Count) { throw '提交文件和待推送清单不一致。' }
+    Write-Host "目标 $script:remoteUrl，分支 $script:branch。"
+    Write-Host "待推送 $($files.Count) 个文件"
+    foreach ($file in $files) {
+        $status = if ($file.Status -eq 'A') { '新增' } else { '修改' }
+        Write-Host "  $status $($file.Path) ($($file.Size) 字节)"
+    }
+    if (-not (Confirm-Action '提交并推送上述变更？')) { throw '已取消更新。' }
+    if ($files.Path -match '^\.github/workflows/') { Enable-WorkflowPermission $script:account }
+    $script:commitId = (Invoke-SnapshotGit @('rev-parse', 'HEAD')).Trim()
+    $script:preserveSnapshot = $true
+    Send-Snapshot $script:commitId $script:branch
+    $script:preserveSnapshot = $false
+    Write-Host "更新成功 $script:remoteUrl，分支 $script:branch"
+    Write-Host "提交 $script:commitId"
+}
+
+function Send-Snapshot([string]$CommitId, [string]$Branch) {
+    $ref = "refs/heads/$Branch"
+    $pushArguments = @('push', 'origin', "HEAD:$ref")
+    if ($UpdateExisting) {
+        # The new commit extends this exact base. The lease also detects branch deletion or rewind.
+        $pushArguments = @('push', "--force-with-lease=${ref}:$script:updateBase", 'origin', "HEAD:$ref")
+    }
 
     do {
         Write-Host '正在推送到 GitHub…'
-        $push = Invoke-Native $script:gitPath ($credentialArgs + @('push', '-u', 'origin', 'main'))
+        $push = Invoke-RemoteGit $pushArguments
         if ($push.Code -eq 0) { return }
 
         Show-NativeFailure $push
-        $remoteHead = Invoke-Native $script:gitPath ($credentialArgs + @('ls-remote', 'origin', 'refs/heads/main'))
-        if ($remoteHead.Code -eq 0 -and $remoteHead.Output -match "^$CommitId\s+refs/heads/main\s*$") {
+        $remoteHead = Invoke-RemoteGit @('ls-remote', 'origin', $ref)
+        if ($remoteHead.Code -eq 0 -and $remoteHead.Output.Trim() -ceq "$CommitId`t$ref") {
             return
         }
+        if ($UpdateExisting -and ($push.Diagnostics + $push.Output) -match 'non-fast-forward|fetch first|stale info') {
+            throw '远程分支已变更。请重新运行脚本，基于最新分支核对并提交。'
+        }
     } while (Confirm-Action '推送失败，是否重试？')
-    throw '仓库已创建，推送尚未确认完成。'
+    throw '推送尚未确认完成。'
 }
 
 $script:tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $sessionConfig = $null
 $script:preserveSnapshot = $false
+$script:branch = 'main'
+$script:updateBase = ''
 $savedEnvironment = @{}
 $controlledVariables = @('Path', 'GH_TOKEN', 'GITHUB_TOKEN', 'GH_FORCE_TTY', 'GH_PROMPT_DISABLED',
     'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
@@ -392,6 +598,16 @@ $env:GIT_TERMINAL_PROMPT = '0'
 
 $exitCode = 0
 try {
+    if (-not $UpdateExisting) {
+        Write-Host '1、新建'
+        Write-Host '2、更新'
+        do {
+            $choice = (Read-Host '请选择操作 [1/2]').Trim()
+            if ($choice -notin @('1', '2')) { Write-Host '请输入 1 或 2。' }
+        } until ($choice -in @('1', '2'))
+        $UpdateExisting = $choice -eq '2'
+    }
+
     $gitLocations = @(
         "$env:ProgramFiles\Git\cmd\git.exe"
         "$env:LOCALAPPDATA\Programs\Git\cmd\git.exe"
@@ -412,6 +628,10 @@ try {
     ), $utf8)
     $env:GIT_CONFIG_GLOBAL = $sessionConfig
 
+    if ($UpdateExisting) {
+        Update-GitHubRepository
+        return
+    }
     $target = Read-GitHubTarget
     $account = Connect-GitHub $target.Login
     do {
@@ -442,7 +662,8 @@ try {
     if ($files.Path -match '^\.github/workflows/') { Enable-WorkflowPermission $account }
 
     New-GitHubRepository $account.Login $repo $private
-    Send-Snapshot $commitId
+    Invoke-SnapshotGit @('remote', 'add', 'origin', "$script:remoteUrl.git") | Out-Null
+    Send-Snapshot $commitId $script:branch
     $script:preserveSnapshot = $false
     Write-Host "上传成功 $script:remoteUrl"
     Write-Host "提交 $commitId"
@@ -456,7 +677,12 @@ try {
         if ($commitId) { Write-Host "提交 $commitId" }
         if ($script:remoteUrl) {
             Write-Host "恢复推送前，请确认 GitHub CLI 当前使用 $($account.Login)。"
-            Write-Host ('git -C "{0}" -c credential.helper= -c "credential.helper=!gh auth git-credential" push -u "{1}.git" main' -f $script:snapshotPath, $script:remoteUrl)
+            $escapedBranch = $script:branch.Replace("'", "''")
+            $lease = ''
+            if ($UpdateExisting) {
+                $lease = " '--force-with-lease=refs/heads/${escapedBranch}:$script:updateBase'"
+            }
+            Write-Host ('git -C "{0}" -c credential.helper= -c "credential.helper=!gh auth git-credential" push{1} "{2}.git" ''HEAD:refs/heads/{3}''' -f $script:snapshotPath, $lease, $script:remoteUrl, $escapedBranch)
         }
     } else {
         try { Remove-Snapshot } catch { Write-Host "临时目录清理失败。$($_.Exception.Message)" }
