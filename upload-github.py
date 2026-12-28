@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Interactive GitHub uploader for Linux."""
 
+import hashlib
 import json
 import os
 import re
@@ -142,9 +143,11 @@ def authorize_workflows(env, session, files):
     return updated[0]
 
 
-def read_source():
+def read_source(label="本地项目文件夹或单个文件路径", *, optional=False):
     while True:
-        value = prompt("本地项目文件夹或单个文件路径")
+        value = prompt(label)
+        if optional and not value:
+            return None
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
         if value:
@@ -317,20 +320,183 @@ def push(directory, env, branch, base, commit_id, update):
             raise UploadError("推送尚未确认完成。")
 
 
+def read_release_file(label):
+    while True:
+        path = read_source(label, optional=True)
+        if path is None or path.is_file():
+            return path
+        print("请选择单个文件。")
+
+
+def release_rows(env, endpoint, query):
+    response = api(env, "--paginate", f"{endpoint}?per_page=100", "--jq", query)
+    return [line.split("\t") for line in response.stdout.decode().splitlines()]
+
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def release_assets(env, endpoint, release_id):
+    rows = release_rows(
+        env, f"{endpoint}/releases/{release_id}/assets",
+        '.[] | [.name, .state, .digest] | @tsv',
+    )
+    assets = {}
+    for name, state, digest in rows:
+        if state != "uploaded" or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise UploadError(f"草稿附件 {name} 尚未就绪或缺少 SHA-256。请在 GitHub 检查该附件。")
+        assets[name] = digest[7:]
+    return assets
+
+
+def collect_release_files(existing, scratch):
+    checksum_name = "SHA256SUMS.txt"
+    hashes = {name: digest for name, digest in existing.items() if name != checksum_name}
+    uploads = {}
+    while True:
+        path = read_release_file("发行附件文件路径（可多次输入，回车结束）")
+        if path is None:
+            break
+        name = path.name
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) or name.lower() == checksum_name.lower():
+            print("请使用由英文字母、数字、下划线、点和连字符组成的附件文件名。SHA256SUMS.txt 会自动生成。")
+            continue
+        digest = file_digest(path)
+        if name in hashes and hashes[name] != digest:
+            raise UploadError(f"附件 {name} 与已选或已上传的同名文件内容不同。")
+        hashes[name] = digest
+        if name not in existing:
+            uploads[name] = path
+    if hashes:
+        checksum = scratch / checksum_name
+        checksum.write_text(
+            "".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes)),
+            encoding="ascii",
+        )
+        hashes[checksum_name] = file_digest(checksum)
+        if checksum_name not in existing:
+            uploads[checksum_name] = checksum
+    if checksum_name in existing and existing[checksum_name] != hashes.get(checksum_name):
+        raise UploadError("草稿已有不同的 SHA256SUMS.txt。请在 GitHub 核对草稿附件后再继续。")
+    return hashes, uploads
+
+
+def publish_release(env, user, repo):
+    full_name = repo["full_name"]
+    endpoint = f"repos/{full_name}"
+    tag_query = '.[] | [.name, .commit.sha] | @tsv'
+    tags = dict(release_rows(env, f"{endpoint}/tags", tag_query))
+    if tags:
+        print("远程标签")
+        for version in tags:
+            print(f"  {version}")
+    while True:
+        tag = prompt("发布标签，如 v1.2.0")
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", tag):
+            check = run(["git", "check-ref-format", f"refs/tags/{tag}"], env=env, check=False)
+            if check.returncode == 0:
+                break
+        print("请输入有效的版本标签。")
+
+    release_id = None
+    for version, candidate, draft in release_rows(
+        env, f"{endpoint}/releases", '.[] | [.tag_name, .id, .draft] | @tsv'
+    ):
+        if version == tag:
+            if draft != "true":
+                raise UploadError(f"标签 {tag} 已有发布的 Release，请选择新版本号。")
+            release_id = candidate
+            print(f"将继续已有草稿 {tag}。")
+            break
+    target = tags.get(tag)
+    if not target:
+        if release_id:
+            raise UploadError(f"草稿 {tag} 的标签不存在，请先核对该草稿的目标提交。")
+        branches = dict(release_rows(env, f"{endpoint}/branches", tag_query))
+        if not branches:
+            raise UploadError("仓库需要至少一个包含提交的分支。")
+        default = repo["default_branch"]
+        print("远程仓库分支")
+        for branch in branches:
+            print(f"  {branch}" + ("（默认）" if branch == default else ""))
+        while True:
+            branch = prompt("选择发布分支", default if default in branches else "")
+            if branch in branches:
+                target = branches[branch]
+                break
+            print("请输入上方列出的分支名，注意大小写。")
+    if not re.fullmatch(r"[0-9a-f]{40}", target):
+        raise UploadError("未能验证标签的目标提交。")
+
+    with tempfile.TemporaryDirectory(prefix="github-release-") as work:
+        if not release_id:
+            title = prompt("Release 标题", tag)
+            notes = read_release_file("发布说明文件路径（回车自动生成）")
+            fields = ["-f", f"tag_name={tag}", "-f", f"target_commitish={target}",
+                      "-f", f"name={title}", "-F", "draft=true"]
+            if notes:
+                fields += ["-F", f"body=@{notes}"]
+            else:
+                fields += ["-F", "generate_release_notes=true"]
+        existing = release_assets(env, endpoint, release_id) if release_id else {}
+        hashes, uploads = collect_release_files(existing, Path(work))
+        print(f"将发布 {full_name} 的 {tag}，目标提交 {target}。")
+        for name in sorted(hashes):
+            print(f"  {name}")
+        if not confirm("发布为最新正式版？"):
+            raise UploadError("已取消发布。")
+
+        try:
+            if tag not in tags:
+                email = f"{user['id']}+{user['login']}@users.noreply.github.com"
+                annotated = api(
+                    env, "--method", "POST", f"{endpoint}/git/tags",
+                    "-f", f"tag={tag}", "-f", f"message=Release {tag}",
+                    "-f", f"object={target}", "-f", "type=commit",
+                    "-f", f"tagger[name]={user['login']}", "-f", f"tagger[email]={email}",
+                    "--jq", ".sha",
+                ).stdout.decode().strip()
+                api(env, "--method", "POST", f"{endpoint}/git/refs",
+                    "-f", f"ref=refs/tags/{tag}", "-f", f"sha={annotated}")
+            if not release_id:
+                response = api(env, "--method", "POST", f"{endpoint}/releases", *fields)
+                release_id = json.loads(response.stdout)["id"]
+            for path in uploads.values():
+                run(["gh", "release", "upload", tag, str(path), "--repo",
+                     f"{GITHUB}/{full_name}"], env=env)
+            if release_assets(env, endpoint, release_id) != hashes:
+                raise UploadError("上传后的附件与预览不一致。")
+            if dict(release_rows(env, f"{endpoint}/tags", tag_query)).get(tag) != target:
+                raise UploadError("远程标签已变更，草稿已保留。")
+            published = api(env, "--method", "PATCH", f"{endpoint}/releases/{release_id}",
+                            "-F", "draft=false", "-f", "make_latest=true")
+            print(f"发布成功 {json.loads(published.stdout)['html_url']}")
+        except (UploadError, OSError, ValueError, KeyboardInterrupt):
+            print(f"可在 GitHub 检查 {full_name} 的标签 {tag} 和发布草稿，再选择同一标签继续。",
+                  file=sys.stderr)
+            raise
+
+
 def main():
-    print("1、新建\n2、更新")
+    print("1、新建\n2、更新\n3、发布 Release")
     choice = ""
-    while choice not in {"1", "2"}:
-        choice = prompt("请选择操作 [1/2]")
+    while choice not in {"1", "2", "3"}:
+        choice = prompt("请选择操作 [1/2/3]")
     update = choice == "2"
+    release = choice == "3"
     missing = [tool for tool in ("git", "gh") if shutil.which(tool) is None]
     if missing:
         raise UploadError("请先用系统包管理器安装 " + "、".join(missing) + "。")
 
     env = github_env()
-    owner, name = read_target(update)
+    owner, name = read_target(update or release)
     login = owner
-    if update:
+    if update or release:
         current = api(env, "user", "--jq", ".login", check=False)
         default = current.stdout.decode().strip() if current.returncode == 0 else owner
         login = prompt("用于推送的 GitHub 用户名", default)
@@ -338,10 +504,13 @@ def main():
     auth_env, user, _ = session
 
     remote = None
-    if update:
+    if update or release:
         repo = json.loads(api(auth_env, f"repos/{owner}/{name}").stdout)
         if repo["archived"] or repo["disabled"] or repo.get("permissions", {}).get("push") is False:
             raise UploadError("当前账号无法推送到该仓库。请检查仓库状态和写入权限。")
+        if release:
+            publish_release(auth_env, user, repo)
+            return
         remote = f"https://{GITHUB}/{repo['full_name']}.git"
 
     scratch = Path(tempfile.mkdtemp(prefix="github-upload-")).resolve()

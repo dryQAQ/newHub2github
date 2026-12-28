@@ -171,9 +171,10 @@ function Get-ExtendedPath([string]$AbsolutePath) {
     return '\\?\' + $AbsolutePath
 }
 
-function Read-Source {
+function Read-Source([string]$Prompt = '要上传的项目文件夹或单个文件路径', [switch]$AllowEmpty) {
     while ($true) {
-        $path = (Read-Host '要上传的项目文件夹或单个文件路径').Trim()
+        $path = (Read-Host $Prompt).Trim()
+        if (-not $path -and $AllowEmpty) { return }
         if ($path -match '^(?:"(.*)"|''(.*)'')$') {
             $path = $Matches[1] + $Matches[2]
         }
@@ -272,10 +273,13 @@ function Invoke-SnapshotGit {
     return $result.Output
 }
 
-function Initialize-Snapshot {
+function Initialize-TemporaryDirectory {
     $script:snapshotPath = [IO.Path]::Combine($script:tempRoot, "github-upload-$([guid]::NewGuid().ToString('N'))")
-    $destination = Get-ExtendedPath $script:snapshotPath
-    [IO.Directory]::CreateDirectory($destination) | Out-Null
+    [IO.Directory]::CreateDirectory((Get-ExtendedPath $script:snapshotPath)) | Out-Null
+}
+
+function Initialize-Snapshot {
+    Initialize-TemporaryDirectory
     Invoke-SnapshotGit @('init', '--quiet', '--initial-branch=main', '--template=') | Out-Null
     Invoke-SnapshotGit @('config', '--local', 'core.longpaths', 'true') | Out-Null
 }
@@ -402,7 +406,7 @@ function Get-ExistingRepository($Target) {
     return $repository
 }
 
-function Read-UpdateBranch([string]$DefaultBranch, [string[]]$Branches) {
+function Read-UpdateBranch([string]$DefaultBranch, [string[]]$Branches, [string]$PromptLabel = '要更新的分支') {
     if ($Branches.Count) {
         Write-Host '远程仓库分支'
         foreach ($name in $Branches) {
@@ -417,7 +421,7 @@ function Read-UpdateBranch([string]$DefaultBranch, [string[]]$Branches) {
         $Branches = @($DefaultBranch)
     }
 
-    $prompt = '要更新的分支'
+    $prompt = $PromptLabel
     if ($Branches -ccontains $DefaultBranch) { $prompt = "$prompt [$DefaultBranch]" }
     while ($true) {
         $branch = (Read-Host $prompt).Trim()
@@ -499,10 +503,9 @@ function Get-StagedChanges {
     return ,$changes
 }
 
-function Update-GitHubRepository {
-    $target = Read-GitHubTarget -Existing
+function Connect-ExistingRepository($Target) {
     $active = Invoke-Native $script:ghPath @('api', '--hostname', 'github.com', 'user', '--jq', '.login')
-    $defaultLogin = if ($active.Code -eq 0 -and $active.Output.Trim()) { $active.Output.Trim() } else { $target.Login }
+    $defaultLogin = if ($active.Code -eq 0 -and $active.Output.Trim()) { $active.Output.Trim() } else { $Target.Login }
     do {
         $login = (Read-Host "用于推送的 GitHub 用户名 [$defaultLogin]").Trim()
         if (-not $login) { $login = $defaultLogin }
@@ -511,7 +514,11 @@ function Update-GitHubRepository {
         } else { break }
     } while ($true)
     $script:account = Connect-GitHub $login
-    $repository = Get-ExistingRepository $target
+    return Get-ExistingRepository $Target
+}
+
+function Update-GitHubRepository {
+    $repository = Connect-ExistingRepository (Read-GitHubTarget -Existing)
     $script:remoteUrl = "https://github.com/$($repository.full_name)"
     Initialize-Snapshot
     Invoke-SnapshotGit @('remote', 'add', 'origin', "$script:remoteUrl.git") | Out-Null
@@ -551,6 +558,173 @@ function Update-GitHubRepository {
     $script:preserveSnapshot = $false
     Write-Host "更新成功 $script:remoteUrl，分支 $script:branch"
     Write-Host "提交 $script:commitId"
+}
+
+function Invoke-ReleaseCommand([string[]]$Arguments) {
+    $result = Invoke-Native $script:ghPath $Arguments
+    if ($result.Code -ne 0) {
+        Show-NativeFailure $result
+        throw 'GitHub 发布操作失败。请查看上方提示。'
+    }
+    return $result.Output
+}
+
+function Get-ReleaseRows([string]$Endpoint, [string]$Filter) {
+    $output = Invoke-ReleaseCommand @('api', '--hostname', 'github.com', '--paginate', "$($Endpoint)?per_page=100", '--jq', $Filter)
+    if ($output) { $output -split '\r?\n' }
+}
+
+function Read-ReleaseFile([string]$Prompt) {
+    while ($source = Read-Source $Prompt -AllowEmpty) {
+        if (-not $source.IsDirectory) { return $source }
+        Write-Host '请选择单个文件。'
+    }
+}
+
+function Get-ReleaseDigest([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try { return (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant() }
+    finally { $stream.Dispose() }
+}
+
+function Publish-GitHubRelease {
+    $repository = Connect-ExistingRepository (Read-GitHubTarget -Existing)
+    $repo = $repository.full_name
+    $endpoint = "repos/$repo"
+    $tagRows = @(Get-ReleaseRows "$endpoint/tags" '.[] | [.name, .commit.sha] | @tsv')
+    if ($tagRows.Count) {
+        Write-Host '远程标签'
+        foreach ($row in $tagRows) { Write-Host "  $(($row -split '\t', 2)[0])" }
+    }
+    do {
+        $tag = (Read-Host '发布标签，如 v1.2.0').Trim()
+        if ($tag -match '^[A-Za-z0-9][A-Za-z0-9._/-]*$') {
+            $check = Invoke-Native $script:gitPath @('check-ref-format', "refs/tags/$tag")
+            if ($check.Code -eq 0) { break }
+        }
+        Write-Host '请输入有效的版本标签，可用英文字母、数字、点、连字符、下划线和斜杠。'
+    } while ($true)
+
+    $releases = @(Get-ReleaseRows "$endpoint/releases" '.[] | [.tag_name, .id, .draft] | @tsv')
+    $release = $releases | Where-Object { ($_ -split '\t')[0] -ceq $tag } | Select-Object -First 1
+    $releaseId = $null
+    if ($release) {
+        $fields = $release -split '\t'
+        if ($fields[2] -ne 'true') { throw "标签 $tag 已有发布的 Release，请选择新版本号。" }
+        $releaseId = $fields[1]
+        Write-Host "将继续已有草稿 $tag。"
+    }
+    $tagRow = $tagRows | Where-Object { ($_ -split '\t', 2)[0] -ceq $tag } | Select-Object -First 1
+    if ($tagRow) {
+        $commit = ($tagRow -split '\t', 2)[1]
+    } else {
+        if ($releaseId) { throw "草稿 $tag 的标签不存在，请先核对该草稿的目标提交。" }
+        $branches = @(Get-ReleaseRows "$endpoint/branches" '.[] | [.name, .commit.sha] | @tsv')
+        if (-not $branches.Count) { throw '仓库需要至少一个包含提交的分支。' }
+        $names = @($branches | ForEach-Object { ($_ -split '\t', 2)[0] })
+        $branch = Read-UpdateBranch $repository.default_branch $names '选择发布分支'
+        $row = $branches | Where-Object { ($_ -split '\t', 2)[0] -ceq $branch } | Select-Object -First 1
+        $commit = ($row -split '\t', 2)[1]
+    }
+    if ($commit -cnotmatch '^[0-9a-f]{40}$') { throw '未能验证标签的目标提交。' }
+
+    $createArgs = @()
+    if (-not $releaseId) {
+        $title = (Read-Host "Release 标题 [$tag]").Trim()
+        if (-not $title) { $title = $tag }
+        $notes = Read-ReleaseFile '发布说明文件路径（回车自动生成）'
+        # Use a file for the title and notes API fields so their quotes and Unicode are preserved.
+        Initialize-TemporaryDirectory
+        $titlePath = Join-Path $script:snapshotPath 'release-title.txt'
+        [IO.File]::WriteAllText($titlePath, $title, $utf8)
+        $createArgs = @('api', '--hostname', 'github.com', '--method', 'POST', "$endpoint/releases",
+            '-f', "tag_name=$tag", '-f', "target_commitish=$commit", '-F', "name=@$titlePath", '-F', 'draft=true')
+        if ($notes) {
+            $createArgs += @('-F', "body=@$($notes.FullName)")
+        } else {
+            $createArgs += @('-F', 'generate_release_notes=true')
+        }
+    }
+
+    $existing = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    if ($releaseId) {
+        foreach ($row in @(Get-ReleaseRows "$endpoint/releases/$releaseId/assets" '.[] | [.name, .state, .digest] | @tsv')) {
+            $name, $state, $digest = $row -split '\t', 3
+            if ($state -ne 'uploaded' -or $digest -cnotmatch '^sha256:[0-9a-f]{64}$') {
+                throw "草稿附件 $name 尚未就绪或缺少 SHA-256。请在 GitHub 检查该附件。"
+            }
+            $existing.Add($name, $digest.Substring(7))
+        }
+    }
+    $hashes = [Collections.Generic.Dictionary[string,string]]::new($existing, [StringComparer]::Ordinal)
+    [void]$hashes.Remove('SHA256SUMS.txt')
+    $uploads = [ordered]@{}
+    while ($file = Read-ReleaseFile '发行附件文件路径（可多次输入，回车结束）') {
+        if ($file.Name -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]*$' -or $file.Name -ieq 'SHA256SUMS.txt') {
+            Write-Host '请使用由英文字母、数字、下划线、点和连字符组成的附件文件名。SHA256SUMS.txt 会自动生成。'
+            continue
+        }
+        $digest = Get-ReleaseDigest $file.FullName
+        if ($hashes.ContainsKey($file.Name) -and $hashes[$file.Name] -cne $digest) {
+            throw "附件 $($file.Name) 与已选或已上传的同名文件内容不同。"
+        }
+        $hashes[$file.Name] = $digest
+        if (-not $existing.ContainsKey($file.Name)) { $uploads[$file.Name] = $file.FullName }
+    }
+    if ($hashes.Count) {
+        if (-not $script:snapshotPath) { Initialize-TemporaryDirectory }
+        $checksumPath = Join-Path $script:snapshotPath 'SHA256SUMS.txt'
+        [string[]]$assetNames = @($hashes.Keys)
+        [Array]::Sort($assetNames, [StringComparer]::Ordinal)
+        $lines = foreach ($name in $assetNames) { "$($hashes[$name])  $name" }
+        [IO.File]::WriteAllText($checksumPath, ($lines -join [char]10) + [char]10, $utf8)
+        $hashes['SHA256SUMS.txt'] = Get-ReleaseDigest $checksumPath
+        if ($existing.ContainsKey('SHA256SUMS.txt')) {
+            if ($existing['SHA256SUMS.txt'] -cne $hashes['SHA256SUMS.txt']) {
+                throw '草稿已有不同的 SHA256SUMS.txt。请在 GitHub 核对草稿附件后再继续。'
+            }
+        } else {
+            $uploads['SHA256SUMS.txt'] = $checksumPath
+        }
+    }
+    Write-Host "将发布 $repo 的 $tag，目标提交 $commit。"
+    foreach ($name in $hashes.Keys) { Write-Host "  $name" }
+    if (-not (Confirm-Action '发布为最新正式版？')) { throw '已取消发布。' }
+
+    try {
+        if (-not $tagRow) {
+            $email = "$($script:account.Id)+$($script:account.Login)@users.noreply.github.com"
+            $date = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+            $object = Invoke-ReleaseCommand @('api', '--hostname', 'github.com', '--method', 'POST', "$endpoint/git/tags",
+                '-f', "tag=$tag", '-f', "message=Release $tag", '-f', "object=$commit", '-f', 'type=commit',
+                '-f', "tagger[name]=$($script:account.Login)", '-f', "tagger[email]=$email", '-f', "tagger[date]=$date", '--jq', '.sha')
+            Invoke-ReleaseCommand @('api', '--hostname', 'github.com', '--method', 'POST', "$endpoint/git/refs",
+                '-f', "ref=refs/tags/$tag", '-f', "sha=$($object.Trim())") | Out-Null
+        }
+        if (-not $releaseId) {
+            $draft = (Invoke-ReleaseCommand $createArgs) | ConvertFrom-Json
+            $releaseId = $draft.id
+        }
+        foreach ($path in $uploads.Values) {
+            Invoke-ReleaseCommand @('release', 'upload', $tag, $path, '--repo', "github.com/$repo") | Out-Null
+        }
+        $rows = @(Get-ReleaseRows "$endpoint/releases/$releaseId/assets" '.[] | [.name, .state, .digest] | @tsv')
+        if ($rows.Count -ne $hashes.Count) { throw '草稿的附件数量与预览不一致。' }
+        foreach ($row in $rows) {
+            $name, $state, $digest = $row -split '\t', 3
+            if ($state -ne 'uploaded' -or -not $hashes.ContainsKey($name) -or $digest -cne "sha256:$($hashes[$name])") {
+                throw "上传后校验失败。$name"
+            }
+        }
+        $verifiedTags = @(Get-ReleaseRows "$endpoint/tags" '.[] | [.name, .commit.sha] | @tsv')
+        if ($verifiedTags -cnotcontains ($tag + [char]9 + $commit)) { throw '远程标签已变更，草稿已保留。' }
+        $published = (Invoke-ReleaseCommand @('api', '--hostname', 'github.com', '--method', 'PATCH',
+            "$endpoint/releases/$releaseId", '-F', 'draft=false', '-f', 'make_latest=true')) | ConvertFrom-Json
+        Write-Host "发布成功 $($published.html_url)"
+    } catch {
+        Write-Host "可在 GitHub 检查 $repo 的标签 $tag 和发布草稿，再选择同一标签继续。"
+        throw
+    }
 }
 
 function Send-Snapshot([string]$CommitId, [string]$Branch) {
@@ -601,10 +775,11 @@ try {
     if (-not $UpdateExisting) {
         Write-Host '1、新建'
         Write-Host '2、更新'
+        Write-Host '3、发布 Release'
         do {
-            $choice = (Read-Host '请选择操作 [1/2]').Trim()
-            if ($choice -notin @('1', '2')) { Write-Host '请输入 1 或 2。' }
-        } until ($choice -in @('1', '2'))
+            $choice = (Read-Host '请选择操作 [1/2/3]').Trim()
+            if ($choice -notin @('1', '2', '3')) { Write-Host '请输入 1、2 或 3。' }
+        } until ($choice -in @('1', '2', '3'))
         $UpdateExisting = $choice -eq '2'
     }
 
@@ -628,6 +803,10 @@ try {
     ), $utf8)
     $env:GIT_CONFIG_GLOBAL = $sessionConfig
 
+    if ($choice -eq '3') {
+        Publish-GitHubRelease
+        return
+    }
     if ($UpdateExisting) {
         Update-GitHubRepository
         return
