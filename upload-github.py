@@ -11,17 +11,25 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+import webbrowser
 from pathlib import Path
 
 
 GITHUB = "github.com"
+DEVICE_AUTH_URL = f"https://{GITHUB}/login/device"
 LOGIN = r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
 REPO = r"[A-Za-z0-9_.-]{1,100}"
 MAX_BLOB_SIZE = 100 * 1024 * 1024
 WORKFLOWS = ".github/workflows/"
+DEVICE_AUTH_RETRY_DELAYS = (2, 5, 10)
 
 
 class UploadError(Exception):
+    pass
+
+
+class GitHubConnectionError(UploadError):
     pass
 
 
@@ -41,7 +49,7 @@ def prompt(label, default=""):
 
 
 def confirm(label):
-    return prompt(f"{label} [y/N]").lower() in {"y", "yes", "是"}
+    return prompt(f"{label}（是/否，默认否）").lower() in {"y", "yes", "是"}
 
 
 def valid_name(name):
@@ -63,6 +71,26 @@ def read_target(update):
         print("请输入有效的 GitHub 用户名或仓库地址。")
 
 
+def find_github_cli(env):
+    directories = os.get_exec_path(env) + [
+        str(Path.home() / ".local" / "bin"),
+        str(Path(__file__).resolve().parent / "bin"),
+    ]
+    failures = []
+    for directory in dict.fromkeys(map(os.path.abspath, directories)):
+        executable = shutil.which(os.path.join(directory, "gh"))
+        if executable is None:
+            continue
+        try:
+            run([executable, "--version"], env=env)
+        except (UploadError, OSError) as error:
+            failures.append(f"GitHub CLI 无法启动（{executable}）。\n{error}")
+        else:
+            return executable
+    failures.append("请安装与系统兼容的 GitHub CLI，再重新运行脚本。")
+    raise UploadError("\n".join(failures))
+
+
 def github_env():
     env = os.environ.copy()
     git_context = {
@@ -71,59 +99,118 @@ def github_env():
         "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
         "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
     }
-    for key in git_context | {"GH_DEBUG", "GH_HOST", "GH_PROMPT_DISABLED"}:
+    for key in git_context | {"GH_DEBUG", "GH_HOST"}:
         env.pop(key, None)
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1")
+    env["UPLOAD_GITHUB_CLI"] = find_github_cli(env)
     return env
 
 
 def api(env, *args, check=True):
-    return run(["gh", "api", "--hostname", GITHUB, *args], env=env, check=check)
+    return run([env["UPLOAD_GITHUB_CLI"], "api", "--hostname", GITHUB, *args], env=env, check=check)
+
+
+def check_github_connection(detail, *, retryable=True):
+    network_errors = (
+        "i/o timeout", "timed out", "tls handshake timeout", "timeout awaiting response",
+        "context deadline exceeded", "connection reset", "connection refused",
+        "network is unreachable", "no route to host", "no such host",
+        "temporary failure in name resolution", "proxyconnect tcp",
+    )
+    normalized = detail.lower()
+    if any(error in normalized for error in network_errors) or re.search(r"\bhttp 5\d\d\b", normalized):
+        error_type = GitHubConnectionError if retryable else UploadError
+        raise error_type(f"连接 GitHub 失败。请检查终端与 github.com、api.github.com 的连接。\n{detail}")
+
+
+def retry_github_connection(operation, *args, delays=(2,)):
+    for attempt, delay in enumerate(delays, start=1):
+        try:
+            return operation(*args)
+        except GitHubConnectionError:
+            print(f"连接 GitHub 失败，{delay} 秒后自动重试（{attempt}/{len(delays)}）。", flush=True)
+            time.sleep(delay)
+    return operation(*args)
+
+
+def verify_github_account(session, login):
+    response = api(session, "--include", "user", check=False)
+    if response.returncode:
+        check_github_connection(response.stderr.decode("utf-8", errors="replace").strip())
+        return None
+    headers, body = response.stdout.replace(b"\r\n", b"\n").split(b"\n\n", 1)
+    user = json.loads(body)
+    if user["login"].lower() != login.lower():
+        return None
+    scopes = next(
+        (line.partition(b":")[2].decode() for line in headers.splitlines()
+         if line.lower().startswith(b"x-oauth-scopes:")),
+        None,
+    )
+    return session, user, scopes
 
 
 def get_session(env, login):
     supplied = env.get("GH_TOKEN") or env.get("GITHUB_TOKEN")
     token_env = {key: value for key, value in env.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
-    candidates = [supplied] if supplied else []
+    if supplied:
+        session = verify_github_account(dict(token_env, GH_TOKEN=supplied), login)
+        if session:
+            return session
     stored = run(
-        ["gh", "auth", "token", "--hostname", GITHUB, "--user", login],
+        [env["UPLOAD_GITHUB_CLI"], "auth", "token", "--hostname", GITHUB, "--user", login],
         env=token_env, check=False,
     )
-    if stored.returncode == 0 and stored.stdout.strip():
-        candidates.append(stored.stdout.decode().strip())
-    for token in candidates:
-        session = dict(token_env, GH_TOKEN=token)
-        response = api(session, "--include", "user", check=False)
-        if response.returncode:
-            continue
-        headers, body = response.stdout.replace(b"\r\n", b"\n").split(b"\n\n", 1)
-        user = json.loads(body)
-        if user["login"].lower() != login.lower():
-            continue
-        scopes = next(
-            (line.partition(b":")[2].decode() for line in headers.splitlines()
-             if line.lower().startswith(b"x-oauth-scopes:")),
-            None,
-        )
-        return session, user, scopes
-    return None
+    if stored.returncode:
+        check_github_connection(stored.stderr.decode("utf-8", errors="replace").strip())
+        return None
+    token = stored.stdout.decode().strip()
+    return verify_github_account(dict(token_env, GH_TOKEN=token), login) if token else None
 
 
-def interactive_gh(env, *args):
+def run_gh_auth(env, *args):
     auth_env = {key: value for key, value in env.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
-    if subprocess.call(["gh", "auth", *args, "--hostname", GITHUB], env=auth_env):
-        raise UploadError("GitHub 授权失败或已取消。")
+    auth_env.pop("GH_FORCE_TTY", None)
+    auth_env.update(NO_COLOR="1", CLICOLOR_FORCE="0")
+    command = [env["UPLOAD_GITHUB_CLI"], "auth", *args, "--hostname", GITHUB]
+    details = []
+    authorization_shown = False
+    with subprocess.Popen(
+        command, env=auth_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+    ) as process:
+        for line in process.stdout:
+            line = line.strip()
+            code = re.search(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b", line) if "one-time code" in line else None
+            if code:
+                authorization_shown = True
+                print(f"一次性设备码 {code.group()}", flush=True)
+            elif line.endswith(DEVICE_AUTH_URL):
+                authorization_shown = True
+                print(f"请在浏览器打开 {DEVICE_AUTH_URL}，输入设备码并完成授权。", flush=True)
+                if sys.stdin.isatty() and (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+                    try:
+                        webbrowser.open(DEVICE_AUTH_URL)
+                    except (OSError, webbrowser.Error):
+                        pass  # The authorization URL is already displayed for manual use.
+            elif line:
+                details.append(line)
+        if process.wait():
+            check_github_connection("\n".join(details), retryable=not authorization_shown)
+            raise UploadError("\n".join(["GitHub 授权失败或已取消。", *details]))
 
 
 def login_to_github(env, login):
-    while True:
-        session = get_session(env, login)
-        if session:
-            print(f"已连接 GitHub 账号 {session[1]['login']}。")
-            return session
-        if not confirm(f"通过浏览器授权 GitHub 账号 {login}？"):
-            raise UploadError("已取消 GitHub 登录。")
-        interactive_gh(env, "login", "--web")
+    session = retry_github_connection(get_session, env, login)
+    if not session:
+        print(f"正在为 GitHub 账号 {login} 发起浏览器授权。", flush=True)
+        retry_github_connection(run_gh_auth, env, "login", "--web", delays=DEVICE_AUTH_RETRY_DELAYS)
+        session = retry_github_connection(get_session, env, login)
+        if not session:
+            raise UploadError(f"未能验证 GitHub 账号 {login}。请核对浏览器中授权的账号后再运行脚本。")
+    print(f"已连接 GitHub 账号 {session[1]['login']}。")
+    return session
 
 
 def authorize_workflows(env, session, files):
@@ -132,12 +219,12 @@ def authorize_workflows(env, session, files):
         return auth_env
     if scopes is None or "workflow" in {scope.strip() for scope in scopes.split(",")}:
         return auth_env
-    if not confirm("变更包含 Actions 工作流，申请 workflow 权限？"):
-        raise UploadError("已取消工作流授权。")
-    interactive_gh(env, "switch", "--user", user["login"])
-    interactive_gh(env, "refresh", "--scopes", "workflow")
+    print("变更包含 GitHub Actions 工作流，正在申请修改工作流的权限。", flush=True)
+    run_gh_auth(env, "switch", "--user", user["login"])
+    retry_github_connection(run_gh_auth, env, "refresh", "--scopes", "workflow",
+                            delays=DEVICE_AUTH_RETRY_DELAYS)
     stored_env = {key: value for key, value in env.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
-    updated = get_session(stored_env, user["login"])
+    updated = retry_github_connection(get_session, stored_env, user["login"])
     if not updated or "workflow" not in {item.strip() for item in (updated[2] or "").split(",")}:
         raise UploadError("未获得 workflow 权限。请检查授权账号和令牌权限。")
     return updated[0]
@@ -200,9 +287,13 @@ def git(directory, env, *args, check=True):
     return run(["git", *args], cwd=directory, env=env, check=check)
 
 
+def git_credential_options(env):
+    executable = shlex.quote(env["UPLOAD_GITHUB_CLI"])
+    return "-c", "credential.helper=", "-c", f"credential.helper=!{executable} auth git-credential"
+
+
 def remote_git(directory, env, *args, check=True):
-    return git(directory, env, "-c", "credential.helper=", "-c",
-               "credential.helper=!gh auth git-credential", *args, check=check)
+    return git(directory, env, *git_credential_options(env), *args, check=check)
 
 
 def choose_branch(directory, env, default):
@@ -409,7 +500,7 @@ def publish_release(env, user, repo):
     ):
         if version == tag:
             if draft != "true":
-                raise UploadError(f"标签 {tag} 已有发布的 Release，请选择新版本号。")
+                raise UploadError(f"标签 {tag} 已有正式发行版，请选择新版本号。")
             release_id = candidate
             print(f"将继续已有草稿 {tag}。")
             break
@@ -435,7 +526,7 @@ def publish_release(env, user, repo):
 
     with tempfile.TemporaryDirectory(prefix="github-release-") as work:
         if not release_id:
-            title = prompt("Release 标题", tag)
+            title = prompt("发行版标题", tag)
             notes = read_release_file("发布说明文件路径（回车自动生成）")
             fields = ["-f", f"tag_name={tag}", "-f", f"target_commitish={target}",
                       "-f", f"name={title}", "-F", "draft=true"]
@@ -467,7 +558,7 @@ def publish_release(env, user, repo):
                 response = api(env, "--method", "POST", f"{endpoint}/releases", *fields)
                 release_id = json.loads(response.stdout)["id"]
             for path in uploads.values():
-                run(["gh", "release", "upload", tag, str(path), "--repo",
+                run([env["UPLOAD_GITHUB_CLI"], "release", "upload", tag, str(path), "--repo",
                      f"{GITHUB}/{full_name}"], env=env)
             if release_assets(env, endpoint, release_id) != hashes:
                 raise UploadError("上传后的附件与预览不一致。")
@@ -483,15 +574,14 @@ def publish_release(env, user, repo):
 
 
 def main():
-    print("1、新建\n2、更新\n3、发布 Release")
+    print("1、新建\n2、更新\n3、发布版本")
     choice = ""
     while choice not in {"1", "2", "3"}:
         choice = prompt("请选择操作 [1/2/3]")
     update = choice == "2"
     release = choice == "3"
-    missing = [tool for tool in ("git", "gh") if shutil.which(tool) is None]
-    if missing:
-        raise UploadError("请先用系统包管理器安装 " + "、".join(missing) + "。")
+    if shutil.which("git") is None:
+        raise UploadError("请先用系统包管理器安装 Git。")
 
     env = github_env()
     owner, name = read_target(update or release)
@@ -531,10 +621,12 @@ def main():
         if not update:
             suggested = re.sub(r"[^A-Za-z0-9_.-]+", "-", source.name if source.is_dir() else source.stem)
             name = read_repo_name(name or suggested.strip("-.")[:100])
-            visibility = ""
-            while visibility not in {"private", "public"}:
-                visibility = prompt("可见性，输入 public 选择公开", "private").lower()
-            private = visibility == "private"
+            while True:
+                visibility = prompt("仓库可见性（1 私有，2 公开）", "1").lower()
+                if visibility in {"1", "2", "私有", "公开", "private", "public"}:
+                    private = visibility in {"1", "私有", "private"}
+                    break
+                print("请输入 1 选择私有，或输入 2 选择公开。")
         changes = stage(directory, auth_env, source, scratch)
         if not changes:
             print("没有需要推送的改动。")
@@ -564,8 +656,8 @@ def main():
             if remote:
                 ref = f"refs/heads/{branch}"
                 opts = [f"--force-with-lease={ref}:{base}"] if update else []
-                args = ["git", "-C", str(directory), "-c", "credential.helper=", "-c",
-                        "credential.helper=!gh auth git-credential", "push", *opts, remote, f"HEAD:{ref}"]
+                args = ["git", "-C", str(directory), *git_credential_options(auth_env),
+                        "push", *opts, remote, f"HEAD:{ref}"]
                 print(f"核对 GitHub CLI 当前账号为 {user['login']} 后，可在终端重试。", file=sys.stderr)
                 print(" ".join(shlex.quote(arg) for arg in args), file=sys.stderr)
         else:
@@ -575,6 +667,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (UploadError, OSError, ValueError, EOFError, KeyboardInterrupt) as error:
-        print(str(error) or "已取消。", file=sys.stderr)
+    except (EOFError, KeyboardInterrupt):
+        print("已取消。", file=sys.stderr)
+        sys.exit(1)
+    except (UploadError, OSError, ValueError) as error:
+        print(error, file=sys.stderr)
         sys.exit(1)
